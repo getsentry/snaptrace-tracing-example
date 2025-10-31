@@ -28,6 +28,9 @@ export interface ProcessingJob {
   status: 'pending' | 'processing' | 'completed' | 'failed';
   createdAt: Date;
   completedAt?: Date;
+  sentryTrace?: string;
+  sentryBaggage?: string;
+  enqueuedAt?: number;
   result?: {
     optimized: boolean;
     thumbnailCreated: boolean;
@@ -64,81 +67,112 @@ export async function processMedia(job: ProcessingJob): Promise<void> {
   job.status = 'processing';
   jobs.set(job.id, job);
 
-  await Sentry.startSpan(
-    {
-      op: 'media.process',
-      name: 'Process media',
-      attributes: {
-        'media.size_bytes': job.fileSize,
-        'media.mime_type': job.fileType,
-        'media.size_bucket': getSizeBucket(job.fileSize),
-        'job.id': job.id
-      }
-    },
-    async (span) => {
-      try {
-        const startTime = Date.now();
-        const operations: string[] = [];
-        
-        // Simulate image optimization
-        if (job.fileType.startsWith('image/')) {
-          console.log('  🎨 Optimizing image...');
-          await simulateDelay(PROCESSING_DELAYS.optimize.min, PROCESSING_DELAYS.optimize.max);
-          operations.push('optimize');
-          
-          // Simulate thumbnail generation
-          console.log('  🖼️  Generating thumbnail...');
-          await simulateDelay(PROCESSING_DELAYS.thumbnail.min, PROCESSING_DELAYS.thumbnail.max);
-          operations.push('thumbnail');
+  // Continue trace from producer using stored trace headers
+  Sentry.continueTrace(
+    { sentryTrace: job.sentryTrace, baggage: job.sentryBaggage },
+    () => {
+      // Parent span for the consumer transaction
+      Sentry.startSpan(
+        {
+          name: 'media_processing_consumer',
+        },
+        (parentSpan) => {
+          // Consumer span: Process the queued job
+          Sentry.startSpan(
+            {
+              op: 'queue.process',
+              name: 'queue_consumer',
+              attributes: {
+                'messaging.message.id': job.id,
+                'messaging.destination.name': 'media-processing',
+                'messaging.message.body.size': job.fileSize,
+                'messaging.message.receive.latency': Date.now() - (job.enqueuedAt || Date.now()),
+                'messaging.message.retry.count': 0,
+              }
+            },
+            async (span) => {
+              try {
+                const startTime = Date.now();
+                const operations: string[] = [];
+                
+                // Add job-specific attributes
+                span?.setAttribute('media.size_bytes', job.fileSize);
+                span?.setAttribute('media.mime_type', job.fileType);
+                span?.setAttribute('media.size_bucket', getSizeBucket(job.fileSize));
+                
+                // Simulate image optimization and thumbnail generation
+                if (job.fileType.startsWith('image/')) {
+                  // Note: No separate spans for these operations - use attributes instead
+                  await optimizeImage(); // Simulated delay
+                  operations.push('optimize');
+                  
+                  await generateThumbnail(); // Simulated delay
+                  operations.push('thumbnail');
+                }
+                
+                // Calculate results
+                const sizeSaved = Math.floor(job.fileSize * 0.3); // 30% reduction
+                const thumbnailCreated = Math.random() > 0.05; // 95% success rate
+                
+                // Rich attributes instead of multiple spans
+                span?.setAttribute('processing.operations', JSON.stringify(operations));
+                span?.setAttribute('processing.optimization_level', 'high');
+                span?.setAttribute('processing.thumbnail_created', thumbnailCreated);
+                span?.setAttribute('processing.duration_ms', Date.now() - startTime);
+                span?.setAttribute('result.size_saved_bytes', sizeSaved);
+                span?.setAttribute('result.size_reduction_percent', 30);
+                span?.setAttribute('result.status', 'success');
+                
+                // Update job status
+                job.status = 'completed';
+                
+                // Mark parent span as successful
+                parentSpan.setStatus({ code: 1, message: 'ok' });
+                
+                // Update job with results
+                job.completedAt = new Date();
+                job.result = {
+                  optimized: true,
+                  thumbnailCreated,
+                  sizeSaved
+                };
+                
+                console.log(`✅ SnapTrace: Processing completed for ${job.fileName} (saved ${(sizeSaved / 1024).toFixed(1)}KB)`);
+                
+              } catch (error) {
+                span?.setAttribute('result.status', 'failed');
+                span?.setAttribute('error.message', error instanceof Error ? error.message : 'Unknown error');
+                parentSpan.setStatus({ code: 2, message: 'error' });
+                
+                // Update job with error
+                job.status = 'failed';
+                job.completedAt = new Date();
+                job.result = {
+                  optimized: false,
+                  thumbnailCreated: false,
+                  error: error instanceof Error ? error.message : 'Unknown error'
+                };
+                
+                Sentry.captureException(error);
+              } finally {
+                jobs.set(job.id, job);
+              }
+            }
+          );
         }
-        
-        // Calculate simulated results
-        const optimizationLevel = randomChoice(['low', 'medium', 'high']);
-        const sizeSaved = Math.floor(job.fileSize * (0.2 + Math.random() * 0.3)); // 20-50% reduction
-        const thumbnailCreated = Math.random() > 0.05; // 95% success rate
-        
-        // Set span attributes for the processing
-        span?.setAttribute('processing.operations', operations);
-        span?.setAttribute('processing.optimization_level', optimizationLevel);
-        span?.setAttribute('processing.thumbnail_created', thumbnailCreated);
-        span?.setAttribute('processing.duration_ms', Date.now() - startTime);
-        span?.setAttribute('result.size_saved_bytes', sizeSaved);
-        span?.setAttribute('result.size_reduction_percent', Math.round((sizeSaved / job.fileSize) * 100));
-        span?.setAttribute('result.status', 'success');
-        
-        // Update job with results
-        job.status = 'completed';
-        job.completedAt = new Date();
-        job.result = {
-          optimized: true,
-          thumbnailCreated,
-          sizeSaved
-        };
-        
-        console.log(`✅ SnapTrace: Processing completed for ${job.fileName} (saved ${(sizeSaved / 1024).toFixed(1)}KB)`);
-        
-      } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        console.error(`❌ SnapTrace: Processing failed for ${job.fileName}:`, errorMessage);
-        
-        span?.setAttribute('result.status', 'failed');
-        span?.setAttribute('error.message', errorMessage);
-        
-        // Update job with error
-        job.status = 'failed';
-        job.completedAt = new Date();
-        job.result = {
-          optimized: false,
-          thumbnailCreated: false,
-          error: errorMessage
-        };
-        
-        Sentry.captureException(error);
-      } finally {
-        jobs.set(job.id, job);
-      }
+      );
     }
   );
+}
+
+// Simulated image optimization function
+async function optimizeImage(): Promise<void> {
+  await simulateDelay(PROCESSING_DELAYS.optimize.min, PROCESSING_DELAYS.optimize.max);
+}
+
+// Simulated thumbnail generation function
+async function generateThumbnail(): Promise<void> {
+  await simulateDelay(PROCESSING_DELAYS.thumbnail.min, PROCESSING_DELAYS.thumbnail.max);
 }
 
 function getSizeBucket(fileSize: number): 'small' | 'medium' | 'large' {
