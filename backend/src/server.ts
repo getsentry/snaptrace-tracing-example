@@ -35,71 +35,59 @@ interface UploadRequest {
   fileSize: number;
 }
 
-// POST /api/upload - Receive upload and start processing
+// POST /api/upload - Receive and validate upload, then enqueue for processing
 app.post('/api/upload', async (req: Request<{}, {}, UploadRequest>, res: Response) => {
   const { fileName, fileType, fileSize } = req.body;
 
-  // Span 2: upload.receive - Backend validates and accepts upload
+  // Validate the upload
+  if (!fileName || !fileType || !fileSize) {
+    return res.status(400).json({ error: 'Missing required fields' });
+  }
+
+  if (fileSize > 50 * 1024 * 1024) { // 50MB limit
+    return res.status(400).json({ error: 'File too large (max 50MB)' });
+  }
+
+  if (!fileType.startsWith('image/')) {
+    return res.status(400).json({ error: 'Only images are supported' });
+  }
+
+  // Create a job for processing
+  const job = createJob(fileName, fileType, fileSize);
+
+  // Producer span: Enqueue media processing job
   await Sentry.startSpan(
     {
-      op: 'upload.receive',
-      name: 'Receive upload',
+      op: 'queue.publish',
+      name: 'queue_producer',
       attributes: {
-        'file.name': fileName,
-        'file.size_bytes': fileSize,
-        'file.mime_type': fileType,
-        'validation.passed': true
+        'messaging.message.id': job.id,
+        'messaging.destination.name': 'media-processing',
+        'messaging.message.body.size': fileSize,
       }
     },
-    async (span) => {
-      try {
-        // Validate the upload
-        if (!fileName || !fileType || !fileSize) {
-          span?.setAttribute('validation.passed', false);
-          span?.setAttribute('validation.error', 'Missing required fields');
-          res.status(400).json({ error: 'Missing required fields' });
-          return;
-        }
+    async () => {
+      // Get trace headers to pass to consumer
+      const { 'sentry-trace': sentryTrace, baggage: sentryBaggage } = Sentry.getTraceData();
+      
+      // Store job with trace headers for async processing
+      job.sentryTrace = sentryTrace;
+      job.sentryBaggage = sentryBaggage;
+      job.enqueuedAt = Date.now();
 
-        if (fileSize > 50 * 1024 * 1024) { // 50MB limit
-          span?.setAttribute('validation.passed', false);
-          span?.setAttribute('validation.error', 'File too large');
-          res.status(400).json({ error: 'File too large (max 50MB)' });
-          return;
-        }
+      console.log(`📸 SnapTrace: Received upload for ${fileName} (${(fileSize / 1024 / 1024).toFixed(2)}MB)`);
 
-        if (!fileType.startsWith('image/')) {
-          span?.setAttribute('validation.passed', false);
-          span?.setAttribute('validation.error', 'Invalid file type');
-          res.status(400).json({ error: 'Only images are supported' });
-          return;
-        }
+      // Start async processing
+      setImmediate(async () => {
+        await processMedia(job);
+      });
 
-        // Create a job for processing
-        const job = createJob(fileName, fileType, fileSize);
-        span?.setAttribute('job.id', job.id);
-
-        console.log(`📸 SnapTrace: Received upload for ${fileName} (${(fileSize / 1024 / 1024).toFixed(2)}MB)`);
-
-        // Start async processing (Span 3 will be created here)
-        setImmediate(async () => {
-          await processMedia(job);
-        });
-
-        // Respond immediately with job ID
-        res.json({
-          jobId: job.id,
-          status: 'accepted',
-          message: 'Upload received and processing started'
-        });
-
-      } catch (error) {
-        console.error('❌ SnapTrace: Failed to receive upload:', error);
-        span?.setAttribute('validation.passed', false);
-        span?.setAttribute('error.message', error instanceof Error ? error.message : 'Unknown error');
-        Sentry.captureException(error);
-        res.status(500).json({ error: 'Failed to process upload' });
-      }
+      // Respond immediately with job ID
+      res.json({
+        jobId: job.id,
+        status: 'accepted',
+        message: 'Upload received and processing started'
+      });
     }
   );
 });
