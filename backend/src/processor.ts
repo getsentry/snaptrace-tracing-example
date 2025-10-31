@@ -68,17 +68,17 @@ export async function processMedia(job: ProcessingJob): Promise<void> {
   jobs.set(job.id, job);
 
   // Continue trace from producer using stored trace headers
-  Sentry.continueTrace(
+  await Sentry.continueTrace(
     { sentryTrace: job.sentryTrace, baggage: job.sentryBaggage },
-    () => {
+    async () => {
       // Parent span for the consumer transaction
-      Sentry.startSpan(
+      await Sentry.startSpan(
         {
           name: 'media_processing_consumer',
         },
-        (parentSpan) => {
+        async (parentSpan) => {
           // Consumer span: Process the queued job
-          Sentry.startSpan(
+          await Sentry.startSpan(
             {
               op: 'queue.process',
               name: 'queue_consumer',
